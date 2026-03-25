@@ -7,8 +7,16 @@ echo "  Claude Code | Copilot CLI | Codex CLI | Gemini CLI"
 echo "============================================="
 echo ""
 
-# ---- Fix ownership (home mounts may arrive as root) ----
-sudo chown -R dev:dev /home/dev 2>/dev/null || true
+# =============================================================================
+# Phase 1: Root setup (fix mount ownership, start desktop, write configs)
+# =============================================================================
+
+# ---- Fix mount permissions ----
+# Rootless podman on macOS uses virtiofs which supports chmod but NOT chown.
+# On native Linux, chown works fine. We try chown first, then chmod as fallback.
+# Both are run because chown may succeed on non-mounted paths but fail on mounts.
+chown -R dev:dev /home/dev 2>/dev/null || chmod -R a+rwX /home/dev 2>/dev/null || true
+chown -R dev:dev /workspace 2>/dev/null || chmod -R a+rwX /workspace 2>/dev/null || true
 
 # ---- Parse arguments ----
 # Usage:
@@ -33,36 +41,39 @@ case "$1" in
         ;;
 esac
 
-# ---- Hydrate auth from env vars (no mounts needed) ----
+# Export so the dev phase can see them
+export TARGET PROMPT
+
+# ---- Hydrate auth from env vars (write as dev so ownership is correct) ----
 
 # Codex: write auth.json from CODEX_AUTH env var (CLI needs the file on disk)
 if [ -n "$CODEX_AUTH" ]; then
-    mkdir -p ~/.codex
-    echo "$CODEX_AUTH" > ~/.codex/auth.json
-    chmod 600 ~/.codex/auth.json
+    gosu dev mkdir -p /home/dev/.codex
+    echo "$CODEX_AUTH" | gosu dev tee /home/dev/.codex/auth.json > /dev/null
+    chmod 600 /home/dev/.codex/auth.json
     unset CODEX_AUTH
 fi
 
 # Copilot: write apps.json from COPILOT_APPS env var (IDE/extension OAuth tokens)
 if [ -n "$COPILOT_APPS" ]; then
-    mkdir -p ~/.config/github-copilot
-    echo "$COPILOT_APPS" > ~/.config/github-copilot/apps.json
-    chmod 600 ~/.config/github-copilot/apps.json
+    gosu dev mkdir -p /home/dev/.config/github-copilot
+    echo "$COPILOT_APPS" | gosu dev tee /home/dev/.config/github-copilot/apps.json > /dev/null
+    chmod 600 /home/dev/.config/github-copilot/apps.json
     unset COPILOT_APPS
 fi
 
 # Gemini: write oauth_creds.json + settings.json from env vars
 if [ -n "$GEMINI_OAUTH" ]; then
-    mkdir -p ~/.gemini
-    echo "$GEMINI_OAUTH" > ~/.gemini/oauth_creds.json
-    chmod 600 ~/.gemini/oauth_creds.json
+    gosu dev mkdir -p /home/dev/.gemini
+    echo "$GEMINI_OAUTH" | gosu dev tee /home/dev/.gemini/oauth_creds.json > /dev/null
+    chmod 600 /home/dev/.gemini/oauth_creds.json
     # settings.json tells the CLI to use oauth-personal auth
-    [ ! -f ~/.gemini/settings.json ] && \
-        echo '{"security":{"auth":{"selectedType":"oauth-personal"}}}' > ~/.gemini/settings.json
+    [ ! -f /home/dev/.gemini/settings.json ] && \
+        echo '{"security":{"auth":{"selectedType":"oauth-personal"}}}' | gosu dev tee /home/dev/.gemini/settings.json > /dev/null
     unset GEMINI_OAUTH
 fi
 # Ensure ~/.gemini dir exists for projects.json etc.
-mkdir -p ~/.gemini
+gosu dev mkdir -p /home/dev/.gemini
 
 # ---- Git credentials (SSH key + HTTPS tokens) ----
 
@@ -70,18 +81,22 @@ mkdir -p ~/.gemini
 # Generate: ssh-keygen -t ed25519 -f deploy_key -N ""
 # Pass:     -e GIT_SSH_KEY="$(base64 < deploy_key)"
 if [ -n "$GIT_SSH_KEY" ]; then
-    mkdir -p ~/.ssh && chmod 700 ~/.ssh
-    echo "$GIT_SSH_KEY" | base64 -d > ~/.ssh/id_ed25519
-    chmod 600 ~/.ssh/id_ed25519
+    gosu dev mkdir -p /home/dev/.ssh
+    chmod 700 /home/dev/.ssh
+    echo "$GIT_SSH_KEY" | base64 -d | gosu dev tee /home/dev/.ssh/id_ed25519 > /dev/null
+    chmod 600 /home/dev/.ssh/id_ed25519
     # Generate public key from private key
-    ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub 2>/dev/null || true
+    gosu dev ssh-keygen -y -f /home/dev/.ssh/id_ed25519 > /home/dev/.ssh/id_ed25519.pub 2>/dev/null || true
     # Accept host keys automatically (container is ephemeral)
-    [ ! -f ~/.ssh/config ] && cat > ~/.ssh/config <<'SSH'
+    if [ ! -f /home/dev/.ssh/config ]; then
+        cat > /home/dev/.ssh/config <<'SSH'
 Host *
     StrictHostKeyChecking accept-new
     UserKnownHostsFile ~/.ssh/known_hosts
 SSH
-    chmod 600 ~/.ssh/config
+        chown dev:dev /home/dev/.ssh/config 2>/dev/null || true
+        chmod 600 /home/dev/.ssh/config
+    fi
     unset GIT_SSH_KEY
 fi
 
@@ -95,8 +110,9 @@ fi
 #   GITLAB_URL   - GitLab base URL (default: https://gitlab.com)
 #   GIT_HOST     - additional git host URL (e.g. https://gitea.example.com)
 if [ -n "$GIT_TOKEN" ]; then
-    CRED_FILE=~/.git-credentials
+    CRED_FILE=/home/dev/.git-credentials
     : > "$CRED_FILE"
+    chown dev:dev "$CRED_FILE" 2>/dev/null || true
     chmod 600 "$CRED_FILE"
 
     _github_host=$(echo "${GITHUB_URL:-https://github.com}" | sed 's|https\?://||; s|/.*||')
@@ -110,7 +126,7 @@ if [ -n "$GIT_TOKEN" ]; then
         echo "https://token:${GIT_TOKEN}@${_git_host}" >> "$CRED_FILE"
     fi
 
-    git config --global credential.helper "store --file $CRED_FILE"
+    gosu dev git config --global credential.helper "store --file $CRED_FILE"
 
     # Export GIT_TOKEN as GITHUB_TOKEN so CLI agents (Claude Code, etc.)
     # recognize that git push credentials are available.
@@ -121,68 +137,68 @@ if [ -n "$GIT_TOKEN" ]; then
 fi
 
 # Git user identity (optional, for commits)
-[ -n "$GIT_USER_NAME" ] && git config --global user.name "$GIT_USER_NAME"
-[ -n "$GIT_USER_EMAIL" ] && git config --global user.email "$GIT_USER_EMAIL"
-git config --global --add safe.directory /workspace
+[ -n "$GIT_USER_NAME" ] && gosu dev git config --global user.name "$GIT_USER_NAME"
+[ -n "$GIT_USER_EMAIL" ] && gosu dev git config --global user.email "$GIT_USER_EMAIL"
+gosu dev git config --global --add safe.directory /workspace
 
 # ---- Pre-configure trust & onboarding (skip interactive prompts) ----
 # Only write defaults when no user-provided config exists (preserves mounts).
 
 # Claude Code: skip first-run theme picker
-if [ ! -f ~/.claude.json ]; then
-    echo '{"hasCompletedOnboarding":true}' > ~/.claude.json
+if [ ! -f /home/dev/.claude.json ]; then
+    echo '{"hasCompletedOnboarding":true}' | gosu dev tee /home/dev/.claude.json > /dev/null
 fi
 
 # Copilot: pre-trust /workspace
-mkdir -p ~/.copilot
-if [ ! -f ~/.copilot/config.json ]; then
-    echo '{"trusted_folders":["/workspace"]}' > ~/.copilot/config.json
-elif ! grep -q '"/workspace"' ~/.copilot/config.json 2>/dev/null; then
+gosu dev mkdir -p /home/dev/.copilot
+if [ ! -f /home/dev/.copilot/config.json ]; then
+    echo '{"trusted_folders":["/workspace"]}' | gosu dev tee /home/dev/.copilot/config.json > /dev/null
+elif ! grep -q '"/workspace"' /home/dev/.copilot/config.json 2>/dev/null; then
     # Merge /workspace into existing trusted_folders using jq if available
     if command -v jq &>/dev/null; then
-        tmp=$(jq '.trusted_folders = (.trusted_folders // []) + ["/workspace"] | .trusted_folders |= unique' ~/.copilot/config.json)
-        echo "$tmp" > ~/.copilot/config.json
+        tmp=$(jq '.trusted_folders = (.trusted_folders // []) + ["/workspace"] | .trusted_folders |= unique' /home/dev/.copilot/config.json)
+        echo "$tmp" | gosu dev tee /home/dev/.copilot/config.json > /dev/null
     fi
 fi
 
 # Codex: pre-trust /workspace and set default model to skip interactive prompts
-mkdir -p ~/.codex
-if [ ! -f ~/.codex/config.toml ] || ! grep -q 'projects."/workspace"' ~/.codex/config.toml 2>/dev/null; then
-    cat >> ~/.codex/config.toml <<'TOML'
+gosu dev mkdir -p /home/dev/.codex
+if [ ! -f /home/dev/.codex/config.toml ] || ! grep -q 'projects."/workspace"' /home/dev/.codex/config.toml 2>/dev/null; then
+    cat >> /home/dev/.codex/config.toml <<'TOML'
 model = "gpt-5.4"
 
 [projects."/workspace"]
 trust_level = "trusted"
 TOML
+    chown dev:dev /home/dev/.codex/config.toml 2>/dev/null || chmod a+rw /home/dev/.codex/config.toml 2>/dev/null || true
 fi
 
 # Gemini: pre-trust /workspace
-mkdir -p ~/.gemini
-if [ ! -f ~/.gemini/trustedFolders.json ]; then
-    echo '{"/workspace":"TRUST_FOLDER"}' > ~/.gemini/trustedFolders.json
-elif ! grep -q '"/workspace"' ~/.gemini/trustedFolders.json 2>/dev/null; then
+gosu dev mkdir -p /home/dev/.gemini
+if [ ! -f /home/dev/.gemini/trustedFolders.json ]; then
+    echo '{"/workspace":"TRUST_FOLDER"}' | gosu dev tee /home/dev/.gemini/trustedFolders.json > /dev/null
+elif ! grep -q '"/workspace"' /home/dev/.gemini/trustedFolders.json 2>/dev/null; then
     if command -v jq &>/dev/null; then
-        tmp=$(jq '. + {"/workspace":"TRUST_FOLDER"}' ~/.gemini/trustedFolders.json)
-        echo "$tmp" > ~/.gemini/trustedFolders.json
+        tmp=$(jq '. + {"/workspace":"TRUST_FOLDER"}' /home/dev/.gemini/trustedFolders.json)
+        echo "$tmp" | gosu dev tee /home/dev/.gemini/trustedFolders.json > /dev/null
     fi
 fi
 
 # Claude Code: optionally init git in /workspace to skip workspace trust prompt
 # (the trust prompt only appears in non-git directories — known Claude Code bug)
 if [ "$INIT_GIT" = "true" ] && [ ! -d /workspace/.git ]; then
-    git init -q /workspace 2>/dev/null || true
+    gosu dev git init -q /workspace 2>/dev/null || true
 fi
 
 # ---- Clean stale state (needed when relaunching a committed image) ----
-sudo rm -f /var/run/supervisord.pid
-sudo rm -f /tmp/.X1-lock
-sudo rm -rf /tmp/.X11-unix/X1
+rm -f /var/run/supervisord.pid
+rm -f /tmp/.X1-lock
+rm -rf /tmp/.X11-unix/X1
 
-# Start supervisor (Xvfb + Fluxbox + VNC + noVNC) as root via sudo
+# Start supervisor (Xvfb + Fluxbox + VNC + noVNC) directly as root
 echo "[*] Starting desktop environment..."
-sudo mkdir -p /var/log/supervisor
-sudo --preserve-env=DISPLAY,RESOLUTION,VNC_PORT,NOVNC_PORT \
-  /usr/bin/supervisord -c /etc/supervisor/conf.d/supervisord.conf &
+mkdir -p /var/log/supervisor
+/usr/bin/supervisord -c /etc/supervisor/conf.d/supervisord.conf &
 
 # Wait for display to be ready
 sleep 2
@@ -190,25 +206,91 @@ echo "[*] Desktop ready"
 echo "    http://localhost:6080/vnc.html"
 echo ""
 
+# ---- Unlocked secret storage (gnome-keyring via libsecret) ----
+# Start a D-Bus session bus for the dev user and launch gnome-keyring-daemon.
+# Then alias the always-unlocked "session" collection as the default so any
+# app using libsecret (the freedesktop Secret Service API) can store and
+# retrieve credentials without interactive prompts or password entry.
+echo "[*] Starting secret storage (gnome-keyring)..."
+eval "$(gosu dev dbus-launch --sh-syntax)"
+export DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_PID
+
+# Start the secrets component (the session collection is always unlocked)
+gosu dev env DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+    gnome-keyring-daemon --start --components=secrets -d > /tmp/keyring-env 2>/dev/null || true
+if [ -f /tmp/keyring-env ]; then
+    while IFS='=' read -r key value; do
+        case "$key" in
+            GNOME_KEYRING_CONTROL|SSH_AUTH_SOCK|GNOME_KEYRING_PID)
+                export "$key=$value"
+                ;;
+        esac
+    done < /tmp/keyring-env
+    rm -f /tmp/keyring-env
+fi
+
+# Point the "default" alias at the session collection so that secret-tool,
+# libsecret, and any app calling get_default_collection() finds an unlocked
+# keyring immediately (no password prompt, no GUI needed).
+sleep 0.5
+gosu dev env DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+    gdbus call --session \
+    --dest org.freedesktop.secrets \
+    --object-path /org/freedesktop/secrets \
+    --method org.freedesktop.Secret.Service.SetAlias \
+    "default" "/org/freedesktop/secrets/collection/session" \
+    > /dev/null 2>&1 || true
+
+# Write env vars so that gosu dev / tmux sessions inherit them
+cat > /etc/profile.d/keyring.sh <<ENVEOF
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS}"
+export GNOME_KEYRING_CONTROL="${GNOME_KEYRING_CONTROL:-}"
+export GNOME_KEYRING_PID="${GNOME_KEYRING_PID:-}"
+ENVEOF
+chmod 644 /etc/profile.d/keyring.sh
+
+# Also inject into dev's bashrc so interactive shells pick it up
+gosu dev tee -a /home/dev/.bashrc > /dev/null <<RCEOF
+
+# -- Oompa Loompa: secret storage env --
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS}"
+export GNOME_KEYRING_CONTROL="${GNOME_KEYRING_CONTROL:-}"
+export GNOME_KEYRING_PID="${GNOME_KEYRING_PID:-}"
+RCEOF
+
+echo "[*] Secret storage ready (gnome-keyring unlocked)"
+echo ""
+
+# Ensure tmux sessions inherit the D-Bus / keyring env vars.
+# We set them in tmux's global environment so every new session/window gets them.
+gosu dev tmux start-server 2>/dev/null || true
+gosu dev tmux set-environment -g DBUS_SESSION_BUS_ADDRESS "$DBUS_SESSION_BUS_ADDRESS" 2>/dev/null || true
+gosu dev tmux set-environment -g GNOME_KEYRING_CONTROL "${GNOME_KEYRING_CONTROL:-}" 2>/dev/null || true
+gosu dev tmux set-environment -g GNOME_KEYRING_PID "${GNOME_KEYRING_PID:-}" 2>/dev/null || true
+
+# =============================================================================
+# Phase 2: Drop to dev for auth detection + agent launch
+# =============================================================================
+
 # ---- Auth detection ----
 CLAUDE_AUTH=false
 COPILOT_AUTH_OK=false
 CODEX_AUTH_OK=false
 GEMINI_AUTH_OK=false
 
-if [ -n "$ANTHROPIC_API_KEY" ] || [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || [ -f ~/.claude/.credentials.json ] 2>/dev/null; then
+if [ -n "$ANTHROPIC_API_KEY" ] || [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || [ -f /home/dev/.claude/.credentials.json ] 2>/dev/null; then
     CLAUDE_AUTH=true
 fi
 
-if gh auth status &>/dev/null || [ -n "$COPILOT_GITHUB_TOKEN" ] || [ -n "$GH_TOKEN" ] || [ -n "$GITHUB_TOKEN" ]; then
+if gosu dev gh auth status &>/dev/null || [ -n "$COPILOT_GITHUB_TOKEN" ] || [ -n "$GH_TOKEN" ] || [ -n "$GITHUB_TOKEN" ]; then
     COPILOT_AUTH_OK=true
 fi
 
-if [ -f ~/.codex/auth.json ] 2>/dev/null || [ -n "$OPENAI_API_KEY" ]; then
+if [ -f /home/dev/.codex/auth.json ] 2>/dev/null || [ -n "$OPENAI_API_KEY" ]; then
     CODEX_AUTH_OK=true
 fi
 
-if [ -n "$GEMINI_API_KEY" ] || [ -n "$GOOGLE_API_KEY" ] || [ -f ~/.gemini/oauth_creds.json ] 2>/dev/null; then
+if [ -n "$GEMINI_API_KEY" ] || [ -n "$GOOGLE_API_KEY" ] || [ -f /home/dev/.gemini/oauth_creds.json ] 2>/dev/null; then
     GEMINI_AUTH_OK=true
 fi
 
@@ -228,11 +310,11 @@ echo ""
 
 # Internal: tmux sessions keep agents alive and shareable across connections.
 # Users never need to interact with tmux directly.
-tmux new-session -d -s shell -c /workspace 2>/dev/null || true
+gosu dev tmux new-session -d -s shell -c /workspace 2>/dev/null || true
 
 # -- Claude Code: --dangerously-skip-permissions (yolo mode) --
 CLAUDE_LAUNCHED=false
-tmux new-session -d -s claude -c /workspace 2>/dev/null || true
+gosu dev tmux new-session -d -s claude -c /workspace 2>/dev/null || true
 if [ "$CLAUDE_AUTH" = true ] && [ "$TARGET" = "all" -o "$TARGET" = "claude" ]; then
     CLAUDE_CMD="claude --dangerously-skip-permissions"
     if [ -n "$MODEL" ]; then
@@ -241,14 +323,14 @@ if [ "$CLAUDE_AUTH" = true ] && [ "$TARGET" = "all" -o "$TARGET" = "claude" ]; t
     if [ -n "$PROMPT" ]; then
         CLAUDE_CMD="$CLAUDE_CMD -p $(printf '%q' "$PROMPT")"
     fi
-    tmux send-keys -t claude "$CLAUDE_CMD" Enter
+    gosu dev tmux send-keys -t claude "$CLAUDE_CMD" Enter
     # Auto-accept startup prompts (Claude Code bug #28506:
     # --dangerously-skip-permissions doesn't bypass trust/confirm prompts).
     # Prompt 1: "trust this folder" (Enter — default is "Yes, I trust")
     # Prompt 2: "bypass permissions" (Down to select "Yes", then Enter)
-    (sleep 5 && tmux send-keys -t claude Enter \
-     && sleep 4 && tmux send-keys -t claude Down \
-     && sleep 1 && tmux send-keys -t claude Enter) &
+    (sleep 5 && gosu dev tmux send-keys -t claude Enter \
+     && sleep 4 && gosu dev tmux send-keys -t claude Down \
+     && sleep 1 && gosu dev tmux send-keys -t claude Enter) &
     CLAUDE_LAUNCHED=true
     echo "    Claude Code:   running"
 elif [ "$TARGET" = "claude" ] && [ "$CLAUDE_AUTH" = false ]; then
@@ -259,7 +341,7 @@ fi
 
 # -- Copilot CLI: --allow-all --no-ask-user (yolo mode) --
 COPILOT_LAUNCHED=false
-tmux new-session -d -s copilot -c /workspace 2>/dev/null || true
+gosu dev tmux new-session -d -s copilot -c /workspace 2>/dev/null || true
 if [ "$COPILOT_AUTH_OK" = true ] && [ "$TARGET" = "all" -o "$TARGET" = "copilot" ]; then
     COPILOT_CMD="copilot --allow-all --no-ask-user"
     if [ -n "$MODEL" ]; then
@@ -268,7 +350,7 @@ if [ "$COPILOT_AUTH_OK" = true ] && [ "$TARGET" = "all" -o "$TARGET" = "copilot"
     if [ -n "$PROMPT" ]; then
         COPILOT_CMD="$COPILOT_CMD -p $(printf '%q' "$PROMPT")"
     fi
-    tmux send-keys -t copilot "$COPILOT_CMD" Enter
+    gosu dev tmux send-keys -t copilot "$COPILOT_CMD" Enter
     COPILOT_LAUNCHED=true
     echo "    Copilot CLI:   running"
 elif [ "$TARGET" = "copilot" ] && [ "$COPILOT_AUTH_OK" = false ]; then
@@ -279,7 +361,7 @@ fi
 
 # -- Codex CLI: --dangerously-bypass-approvals-and-sandbox (yolo mode) --
 CODEX_LAUNCHED=false
-tmux new-session -d -s codex -c /workspace 2>/dev/null || true
+gosu dev tmux new-session -d -s codex -c /workspace 2>/dev/null || true
 if [ "$CODEX_AUTH_OK" = true ] && [ "$TARGET" = "all" -o "$TARGET" = "codex" ]; then
     CODEX_CMD="codex --dangerously-bypass-approvals-and-sandbox"
     if [ -n "$MODEL" ]; then
@@ -288,7 +370,7 @@ if [ "$CODEX_AUTH_OK" = true ] && [ "$TARGET" = "all" -o "$TARGET" = "codex" ]; 
     if [ -n "$PROMPT" ]; then
         CODEX_CMD="$CODEX_CMD $(printf '%q' "$PROMPT")"
     fi
-    tmux send-keys -t codex "$CODEX_CMD" Enter
+    gosu dev tmux send-keys -t codex "$CODEX_CMD" Enter
     CODEX_LAUNCHED=true
     echo "    Codex CLI:     running"
 elif [ "$TARGET" = "codex" ] && [ "$CODEX_AUTH_OK" = false ]; then
@@ -299,7 +381,7 @@ fi
 
 # -- Gemini CLI: --yolo (yolo mode) --
 GEMINI_LAUNCHED=false
-tmux new-session -d -s gemini -c /workspace 2>/dev/null || true
+gosu dev tmux new-session -d -s gemini -c /workspace 2>/dev/null || true
 if [ "$GEMINI_AUTH_OK" = true ] && [ "$TARGET" = "all" -o "$TARGET" = "gemini" ]; then
     GEMINI_CMD="gemini --yolo"
     if [ -n "$MODEL" ]; then
@@ -308,7 +390,7 @@ if [ "$GEMINI_AUTH_OK" = true ] && [ "$TARGET" = "all" -o "$TARGET" = "gemini" ]
     if [ -n "$PROMPT" ]; then
         GEMINI_CMD="$GEMINI_CMD -p $(printf '%q' "$PROMPT")"
     fi
-    tmux send-keys -t gemini "$GEMINI_CMD" Enter
+    gosu dev tmux send-keys -t gemini "$GEMINI_CMD" Enter
     GEMINI_LAUNCHED=true
     echo "    Gemini CLI:    running"
 elif [ "$TARGET" = "gemini" ] && [ "$GEMINI_AUTH_OK" = false ]; then
@@ -336,12 +418,12 @@ elif [ "$GEMINI_LAUNCHED" = true ]; then
     ATTACH_TO="gemini"
 fi
 
-# If TTY is attached, connect to the agent
+# If TTY is attached, connect to the agent (as dev)
 if [ -t 0 ]; then
     if [ -n "$ATTACH_TO" ]; then
-        exec tmux a -t "$ATTACH_TO"
+        exec gosu dev tmux a -t "$ATTACH_TO"
     else
-        exec bash
+        exec gosu dev bash
     fi
 else
     # Keep container alive

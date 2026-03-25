@@ -20,7 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     # Core tools
     git curl wget jq ripgrep fd-find fzf tmux vim neovim \
     openssh-client gnupg ca-certificates build-essential \
-    python3 python3-pip sudo \
+    python3 python3-pip sudo gosu \
     # Virtual display + VNC
     xvfb x11vnc xterm \
     # Lightweight window manager
@@ -32,6 +32,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     firefox-esr \
     # Misc GUI/X11 utilities
     xdg-utils dbus-x11 libnotify-bin \
+    # Secret storage (unlocked keyring for agent credential storage)
+    gnome-keyring libsecret-1-0 libsecret-tools \
+    # Media + screenshots
+    ffmpeg scrot \
     # Process manager
     supervisor \
     # For Playwright system deps
@@ -98,7 +102,7 @@ COPY --chmod=755 agent-select.sh /usr/local/bin/agent-select
 # -----------------------------------------------------------------------------
 EXPOSE 6080 5900 3000 3001 3002 3003 3004 3005
 
-USER dev
+# Entrypoint runs as root to fix mount ownership, then drops to dev via gosu
 WORKDIR /workspace
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
